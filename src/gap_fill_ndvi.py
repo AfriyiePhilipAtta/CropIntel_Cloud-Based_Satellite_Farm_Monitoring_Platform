@@ -1,72 +1,23 @@
-"""Gap-fill missing Sentinel-2 NDVI readings using Sentinel-1 radar, for the
-real CropIntel acquisition-history files.
+"""Test a random forest against linear interpolation before estimating gaps in optical NDVI.
 
-WHAT THIS IS AND IS NOT
-------------------------
-This module is additive and read-only with respect to the pipeline's real
-observation records. It never writes to s2_ndvi_history.csv or
-s1_radar_history.csv -- transform_data.py already documents both of those as
-records of real, dated satellite acquisitions only, and field_report.py's
-Field Trends chart currently relies on that guarantee (it breaks the plotted
-line across any gap, on purpose, so a cloud gap is never shown as a smooth
-slope). This module writes its predictions to a separate file,
-s2_ndvi_gap_filled.csv, so that guarantee stays true for the two files that
-already exist.
-
-Every value in the output file is a MODEL PREDICTION, not a measurement.
-Nothing here is wired into decision_engine.py. It must not be allowed to
-change action_priority, overall_confidence_client, or any other
-client-facing decision field -- it exists only to optionally draw extra
-(visually distinct) points on the Field Trends chart. This mirrors the
-existing RVI_SIGNAL_ENABLED pattern in config.py / decision_engine.py:
-default OFF, additive only, gated behind one flag.
-
-METHOD
+Inputs
 ------
-Random forest (classical ML, not deep learning), trained per farm on:
-  - the two nearest real NDVI readings around the target date
-    (last_clear_ndvi / next_clear_ndvi and how many days away each is)
-  - day-of-year seasonality (doy_sin / doy_cos)
-  - the Sentinel-1 VV/VH backscatter closest in time to the target date
-This is the same classical Sentinel-1/2 fusion idea discussed earlier for
-this project, following Lasko (2022). I do not have a verified full
-citation (journal, DOI) for that reference in front of me right now --
-confirm it before it appears anywhere client-facing.
+s2_ndvi_history.csv and s1_radar_history.csv in outputs/processed.
 
-BEFORE ENABLING config.NDVI_GAP_FILL_ENABLED
----------------------------------------------
-Run validate_against_held_out_readings() on THIS pipeline's real
-s2_ndvi_history.csv / s1_radar_history.csv. If the random forest does not
-clearly beat the plain linear-interpolation baseline on real farms, do not
-turn the flag on -- that would mean a model guess is not actually better
-than a straight line between two real readings for this data, which is
-exactly the outcome the starter version of this script hit on synthetic
-data. This has NOT yet been run against real CropIntel data (none was
-available when this file was written) -- treat every number this script
-produces as unverified until you have run it yourself.
+Outputs
+-------
+A separate s2_ndvi_gap_filled.csv prediction table when the validation check passes.
 
-REAL-SCHEMA DIFFERENCES FROM THE FIRST DRAFT OF THIS SCRIPT
--------------------------------------------------------------
-- Column names follow transform_data.py's real history files: farm_id /
-  acquisition_date / ndvi / ndmi / ndre (s2_ndvi_history.csv) and farm_id /
-  acquisition_date / vv_db / vh_db / rvi / relative_orbit / orbit_pass
-  (s1_radar_history.csv) -- not the field_id / vv / vh used in the first
-  draft.
-- Sentinel-1 and Sentinel-2 acquisitions do NOT fall on the same calendar
-  dates in reality (the earlier synthetic placeholder data assumed a single
-  shared date axis, which real acquisitions never give you). This version
-  matches each S1 date to the nearest S2 date within a tolerance window
-  using pandas.merge_asof, instead of assuming both instruments were read
-  on the same day.
-- There is no ndvi_texture feature here, because extract_data.py does not
-  currently compute one. Leaving it out rather than inventing a stand-in.
-- Only NDVI is gap-filled. NDMI and NDRE are left alone deliberately: the
-  physical relationship between C-band VV/VH backscatter and NDVI (canopy
-  structure) is far better established in the remote-sensing literature
-  than the relationship between backscatter and NDMI/NDRE (moisture and
-  chlorophyll/nitrogen content). Extending this to NDMI/NDRE would need its
-  own separate validation, not an assumption that whatever works for NDVI
-  transfers.
+How it works
+------------
+The optional model uses neighbouring optical observations, seasonality and radar
+measurements. Check held-out results before enabling the feature. Predictions remain
+separate from measured NDVI and client decisions.
+
+The validation step hides observed NDVI values and compares prediction error with
+interpolation. The source comments mentioned Lasko (2022) without a complete
+reference. The method description here follows the implemented calculations. The
+attribution remains unverified.
 """
 
 from __future__ import annotations

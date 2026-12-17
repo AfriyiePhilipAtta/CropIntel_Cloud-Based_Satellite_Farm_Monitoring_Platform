@@ -1,4 +1,23 @@
-"""
+"""Collect satellite measurements and observed environmental conditions for each farm.
+
+Inputs
+------
+Active farms, the shared --datetime value, satellite collections and any prepared
+STAC tables.
+
+Outputs
+-------
+current_metrics.csv, timeseries.csv and rain_observed_daily.csv under outputs/raw,
+plus field rasters.
+
+How it works
+------------
+The optical source follows the configured Sentinel-2 path. Radar, observed GPM
+rainfall and SMAP soil moisture supply separate evidence. Keep observation times
+distinct from the report time.
+
+Method notes
+------------
 CropIntel observed-data extraction.
 
 Every farm is loaded from a polygon file in POLYGON_DIR and processed
@@ -34,7 +53,10 @@ Execution steps
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+import cropintel_runtime as runtime
 from datetime import timedelta
+from time import monotonic
 
 import ee
 import numpy as np
@@ -64,9 +86,10 @@ from config import (
 from clear_view_state import (
     load_s2_clear_view_state,
     resolve_persisted_clear_view,
-    save_s2_clear_view_state,
+    S2_STATE_FILE,
 )
 from farm_loader import load_farms
+from regional_gee import RegionalGee, enabled as regional_gee_enabled
 from history_cache import WindowCache, geometry_key, iter_windows
 from gee_helpers import (
     coarse_context_geometry,
@@ -93,6 +116,9 @@ SMAP_COLLECTION = "NASA/SMAP/SPL3SMP_E/006"
 # clear_view_state.py, shared with extract_s2_regional.py.
 
 # Columns extract_s2_regional.py supplies when S2_SOURCE is "stac".
+# current_metrics_for_farm() copies exactly these from s2_current.csv into the
+# farm's row. The Earth Engine path (gee_s2_fields) returns the same keys, so
+# downstream scripts see identical columns whichever source is used.
 S2_CURRENT_FIELDS = [
     "s2_scene_count", "s2_lookback_days", "s2_valid_coverage",
     "s2_latest_usable_coverage", "latest_s2_date", "current_ndvi",
@@ -101,6 +127,8 @@ S2_CURRENT_FIELDS = [
     "s2_candidate_date_this_run", "s2_candidate_coverage_this_run",
     "s2_clear_view_regressed_this_run", "s2_source", "s2_offset_rule",
 ]
+# Sentinel-2 columns of one history window in s2_timeseries.csv, listed for
+# reference. _s2_window_external() reads exactly these.
 S2_WINDOW_FIELDS = [
     "ndvi", "ndmi", "ndre", "evi", "s2_valid_coverage", "s2_acquisition_date",
     "s2_acq_ndvi", "s2_acq_ndmi", "s2_acq_ndre", "s2_acq_valid_coverage",
@@ -249,7 +277,7 @@ def smap_collection(farm_geometry, start_dt, end_dt):
 # Measure how much of the farm still has valid NDVI after masking. This avoids
 # accepting a scene that exists in the collection but is cloudy over the farm.
 # ============================================================
-def sentinel2_valid_coverage(composite, farm_geometry):
+def sentinel2_valid_coverage(composite, farm_geometry, farm_area=None):
     """Return the fraction of the farm containing valid cloud-masked NDVI.
 
     A Sentinel-2 collection can contain scenes while every pixel over a small
@@ -272,7 +300,8 @@ def sentinel2_valid_coverage(composite, farm_geometry):
         .getInfo()
     )
     # Divide valid pixel area by total farm area to obtain a 0-1 coverage fraction.
-    farm_area = farm_geometry.area(maxError=10).getInfo()
+    if farm_area is None:
+        farm_area = farm_geometry.area(maxError=10).getInfo()
     if valid_area is None or farm_area is None or float(farm_area) <= 0:
         return 0.0
     return max(0.0, min(1.0, float(valid_area) / float(farm_area)))
@@ -293,6 +322,7 @@ def latest_usable_s2_observation(collection, farm_geometry):
     farm_area = ee.Number(farm_geometry.area(maxError=10))
 
     def add_coverage(image):
+        """Attach the valid NDVI area fraction within this farm to one scene."""
         valid_area_value = (
             ee.Image.pixelArea()
             .rename("valid_area_m2")
@@ -414,6 +444,12 @@ def latest_collection_date(collection):
 # Compare the newest radar observation with an earlier baseline from the same
 # relative orbit and pass direction so viewing geometry remains comparable.
 # ============================================================
+def _radar_metadata(image):
+    """Read the scene time, orbit and pass together for the same selected image."""
+    return runtime.collect(image.get(key) for key in
+                           ("system:time_start", "relativeOrbitNumber_start", "orbitProperties_pass"))
+
+
 def sentinel1_change_summary(farm_geometry, run_dt):
     """Compare the newest radar acquisition with a same-orbit baseline.
 
@@ -456,13 +492,11 @@ def sentinel1_change_summary(farm_geometry, run_dt):
 
     # Use the newest scene to define the orbit and pass used for all comparisons.
     latest = ee.Image(search.sort("system:time_start", False).first())
-    latest_ms = latest.get("system:time_start").getInfo()
+    latest_ms, relative_orbit, orbit_pass = _radar_metadata(latest)
     latest_dt = millis_to_datetime(latest_ms)
     if latest_dt is None:
         return result
 
-    relative_orbit = latest.get("relativeOrbitNumber_start").getInfo()
-    orbit_pass = latest.get("orbitProperties_pass").getInfo()
     result.update(
         {
             "latest_s1_date": latest_dt.date().isoformat(),
@@ -586,11 +620,10 @@ def sentinel1_gap_change_summary(farm_geometry, optical_date, run_dt):
 
     # Use the newest scene to define the orbit and pass used for all comparisons.
     latest = ee.Image(search.sort("system:time_start", False).first())
-    latest_dt = millis_to_datetime(latest.get("system:time_start").getInfo())
+    latest_ms, relative_orbit, orbit_pass = _radar_metadata(latest)
+    latest_dt = millis_to_datetime(latest_ms)
     if latest_dt is None:
         return result
-    relative_orbit = latest.get("relativeOrbitNumber_start").getInfo()
-    orbit_pass = latest.get("orbitProperties_pass").getInfo()
 
     # Build the current radar value from acquisitions on that same UTC day and
     # with the same orbit/pass, preventing incompatible viewing geometries.
@@ -696,9 +729,9 @@ def sentinel1_gap_change_summary(farm_geometry, optical_date, run_dt):
 # Because GPM is coarse, sample a buffered area around the farm rather than the
 # exact polygon. Convert half-hour precipitation to millimetres and sum the period.
 # ============================================================
-def observed_rainfall_between(farm_geometry, start_dt, end_dt):
+def _rain_collection(farm_geometry, start_dt, end_dt):
     """
-    Sum GPM half-hour rainfall over a local context area around the farm.
+    Prepare the same GPM collection for single windows and grouped days.
 
     GPM is too coarse for exact field-scale reduction on small parcels. The
     sampling geometry is therefore a centroid buffer and the result must be
@@ -716,34 +749,42 @@ def observed_rainfall_between(farm_geometry, start_dt, end_dt):
         .filterDate(dt_string(start_dt), dt_string(end_dt))
         .select("precipitation")
     )
-    count = int(collection.size().getInfo() or 0)
-    if count == 0:
-        return np.nan, 0
+    return collection, context_geometry
 
+
+def _rain_depth(collection, context_geometry):
+    """Return a lazy single-window reduction, keeping the half-hour conversion."""
     # GPM precipitation is a rate for each half-hour image; multiply by 0.5
     # hour, then sum all images to obtain rainfall depth for the period.
     rainfall = collection.map(
         lambda image: image.multiply(0.5).rename("rain_mm")
     ).sum()
 
-    value = (
-        rainfall.reduceRegion(
-            reducer=ee.Reducer.mean(),
-            geometry=context_geometry,
-            scale=GPM_SCALE_METERS,
-            bestEffort=True,
-            maxPixels=1_000_000_000,
-        )
-        .get("rain_mm")
-        .getInfo()
+    return rainfall.reduceRegion(
+        reducer=ee.Reducer.mean(), geometry=context_geometry,
+        scale=GPM_SCALE_METERS, bestEffort=True, maxPixels=1_000_000_000,
     )
-    return (float(value) if value is not None else np.nan), count
+
+
+def _rain_values(windows):
+    """Count first so a window with no images is never reduced or reported as dry."""
+    counts = runtime.collect(c.size() for c, area in windows)
+    depths = iter(runtime.collect(_rain_depth(c, area)
+                                  for (c, area), n in zip(windows, counts) if n))
+    for n in counts:
+        value = next(depths).get("rain_mm") if n else None
+        yield (float(value) if value is not None else np.nan), int(n or 0)
+
+
+def observed_rainfall_between(farm_geometry, start_dt, end_dt):
+    """Return rainfall depth and image count for a single observation window."""
+    return next(_rain_values([_rain_collection(farm_geometry, start_dt, end_dt)]))
 
 
 # STEP 18: BUILD DAILY OBSERVED RAINFALL
 # Walk through the configured trend period one UTC day at a time and store each
 # day's GPM rainfall plus the number of GPM images contributing to that value.
-def observed_rainfall_daily_for_farm(farm_id, farm_geometry, run_dt, geom_key=None):
+def observed_rainfall_daily_for_farm(farm_id, farm_geometry, run_dt, geom_key=None, regional_daily=None):
     """Return recent DAILY observed GPM rainfall context for one farm.
 
     Each row represents one completed/available UTC day. The same coarse local
@@ -756,23 +797,36 @@ def observed_rainfall_daily_for_farm(farm_id, farm_geometry, run_dt, geom_key=No
     day = (run_dt - timedelta(days=RAINFALL_TREND_DAYS)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    end_day = run_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Cache of single days (window length 1). Days older than the trend
+    # period, minus a week of margin, are dropped when the cache is saved.
     cache = (
         WindowCache("rain_daily", farm_id, geom_key, day - timedelta(days=7))
         if geom_key is not None else None
     )
-    # Move through the trend period one day at a time and keep missing days as NaN.
-    while day <= end_day:
+    # Resolve cache hits before building remote expressions. Keep partial days.
+    periods = []
+    while day < run_dt:
         next_day = min(day + timedelta(days=1), run_dt)
         if next_day <= day:
             break
         cached = cache.get(day, next_day, days=1) if cache is not None else None
-        if cached is not None:
-            rain_mm, image_count = cached["rain_mm"], cached["gpm_image_count"]
-        else:
-            rain_mm, image_count = observed_rainfall_between(farm_geometry, day, next_day)
+        periods.append((day, next_day, cached))
+        day = next_day
+    regional_daily = regional_daily or {}
+    missing = [_rain_collection(farm_geometry, a, b)
+               for a, b, cached in periods if cached is None and (a, b) not in regional_daily]
+    fresh = _rain_values(missing)
+    for day, next_day, cached in periods:
+        if cached is None:
+            regional = regional_daily.get((day, next_day))
+            if regional is not None:
+                rain_mm, image_count = _regional_number(regional["value"]), regional["count"]
+            else:
+                rain_mm, image_count = next(fresh)
             if cache is not None:
                 cache.put(day, next_day, {"rain_mm": rain_mm, "gpm_image_count": image_count})
+        else:
+            rain_mm, image_count = cached["rain_mm"], cached["gpm_image_count"]
         rows.append({
             "farm_id": farm_id,
             "date": day.date().isoformat(),
@@ -780,7 +834,7 @@ def observed_rainfall_daily_for_farm(farm_id, farm_geometry, run_dt, geom_key=No
             "gpm_image_count": image_count,
             "observation_type": "observed",
         })
-        day = day + timedelta(days=1)
+    # Write the updated cache back to disk once, after all days.
     if cache is not None:
         cache.save()
     return rows
@@ -894,6 +948,9 @@ def export_current_rasters(farm_id, shapely_geometry, farm_geometry, composite):
     ndmi_path = farm_raster_dir / f"{farm_id}_ndmi.tif"
     rgb_path = farm_raster_dir / f"{farm_id}_rgb.tif"
 
+    for path in (ndvi_path, ndre_path, ndmi_path):
+        path.with_name(path.stem + "_edge_display.tif").unlink(missing_ok=True)
+
     download_geotiff(
         composite.select("NDVI").clip(farm_geometry).unmask(RASTER_NODATA_VALUE),
         farm_geometry,
@@ -925,6 +982,10 @@ def export_current_rasters(farm_id, shapely_geometry, farm_geometry, composite):
         crs,
     )
 
+    # Clear previous sidecars before rebuilding them for this accepted grid.
+    for index_path in (ndvi_path, ndre_path, ndmi_path):
+        index_path.with_name(index_path.stem + "_fill.tif").unlink(missing_ok=True)
+
     return ndvi_path, ndre_path, ndmi_path, rgb_path, crs
 
 
@@ -933,6 +994,159 @@ def export_current_rasters(farm_id, shapely_geometry, farm_geometry, composite):
 # Combine the accepted optical result, radar change metrics, rainfall and soil
 # moisture into one output row while protecting the saved clear-view history.
 # ============================================================
+def _export_edge_display(farm_id, geometry, shapely_geometry, collection, paths, crs):
+    """Export valid current observations around the farm, for display only.
+
+    Use the same accepted collection, without the analytical farm clip. The
+    40 m buffer is not used in any index reduction, area or inspection logic.
+    Two grouped downloads retain native 10/20 m grids; files are tied to the
+    exact analytical raster by SHA-256. A failure leaves the normal map usable.
+    """
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    import hashlib
+    import rasterio
+    from rasterio.features import geometry_mask
+    from shapely.geometry import mapping, box
+    from shapely.ops import transform as project
+    from pyproj import Transformer
+
+    # Remove stale display files before any attempt, even if a request fails.
+    for path in paths.values():
+        path.with_name(path.stem + "_edge_display.tif").unlink(missing_ok=True)
+    for scale, names in ((10, ("NDVI",)), (20, ("NDMI", "NDRE"))):
+        try:
+            # Original rasters are already clipped. Only request a buffer where
+            # a display-only edge cell is missing or the farm exceeds the grid.
+            required = []
+            for name in names:
+                with rasterio.open(paths[name]) as src:
+                    polygon = project(Transformer.from_crs(4326,src.crs,always_xy=True).transform,shapely_geometry)
+                    touched = geometry_mask([mapping(polygon)],out_shape=src.shape,transform=src.transform,invert=True,all_touched=True)
+                    centres = geometry_mask([mapping(polygon)],out_shape=src.shape,transform=src.transform,invert=True,all_touched=False)
+                    values = src.read(1,masked=True).astype('float32').filled(np.nan)
+                    valid = np.isfinite(values) & (values >= -1) & (values <= 1)
+                    if (touched & ~centres & ~valid).any() or not box(*src.bounds).covers(polygon):
+                        required.append(name)
+            if not required:
+                continue
+            area = geometry.buffer(40)
+            image = collection.median().select(required).clip(area).unmask(RASTER_NODATA_VALUE)
+            with TemporaryDirectory() as td:
+                download = Path(td)/"edge.tif"
+                download_geotiff(image, area, download, scale, crs)
+                with rasterio.open(download) as src:
+                    if src.count != len(required):
+                        raise ValueError("Unexpected buffered band count")
+                    for i, name in enumerate(required, 1):
+                        base = paths[name]
+                        dest = base.with_name(base.stem + "_edge_display.tif")
+                        with rasterio.open(base) as original:
+                            # Never resample a shifted source into apparently
+                            # observed edge pixels. Require the exact native grid.
+                            offset = ~src.transform * (original.transform.c, original.transform.f)
+                            same_scale = np.allclose(tuple(src.transform)[:2]+(src.transform.d,src.transform.e),
+                                                     tuple(original.transform)[:2]+(original.transform.d,original.transform.e),rtol=0,atol=1e-7)
+                            if src.crs != original.crs or not same_scale or any(abs(v-round(v))>1e-5 for v in offset):
+                                raise ValueError("Buffered grid differs from analytical grid")
+                        data = src.read(i, masked=True).astype('float32').filled(np.nan)
+                        valid = np.isfinite(data) & (data >= -1) & (data <= 1)
+                        profile = src.profile.copy()
+                        profile.update(driver='GTiff',count=1,dtype='float32',nodata=-9999.,compress='deflate')
+                        temp = dest.with_suffix('.part.tif')
+                        try:
+                            with rasterio.open(temp,'w',**profile) as out:
+                                out.write(np.where(valid,data,-9999.).astype('float32'),1)
+                                out.update_tags(CROPINTEL_EDGE_BASE_SHA256=hashlib.sha256(base.read_bytes()).hexdigest())
+                            temp.replace(dest)
+                        finally:
+                            temp.unlink(missing_ok=True)
+            print(f"[S2 map] {farm_id} {scale}m display buffer prepared")
+        except Exception as error:
+            print(f"[S2 map] {farm_id} {scale}m display buffer unavailable: {type(error).__name__}")
+
+
+def _dated_mosaic(collection, names):
+    """Pair every valid index with its observation day before selecting pixels.
+
+    Earth Engine mosaics give the last valid observation priority. Ascending
+    acquisition time therefore selects the latest clear pixel. Each date band
+    inherits its own index mask and projection, even for mixed resolutions.
+    """
+    def pair(image):
+        image = ee.Image(image)
+        day = image.date().millis().divide(86400000).floor()
+        bands = []
+        for name in names:
+            value = image.select(name)
+            value = value.updateMask(value.abs().lte(1)).toFloat()
+            bands.extend([value, value.multiply(0).add(day).rename(name+"_day").toFloat()])
+        return ee.Image.cat(*bands).copyProperties(image, ["system:time_start"])
+    return collection.map(pair).sort("system:time_start").mosaic()
+
+
+def _gee_earlier_maps(farm, geometry, run_dt, latest_date, paths):
+    """Fill map gaps only when the existing optical backend is Earth Engine.
+
+    Read only missing in-farm cells. Group NDMI and NDRE into one download
+    where possible. Reject unexpected grids and remove temporary downloads.
+    A failed optional transfer must not cancel the farm's primary report.
+    """
+    import rasterio
+    from rasterio.features import geometry_mask
+    from shapely.geometry import mapping
+    from pyproj import Transformer
+    from shapely.ops import transform as project
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from extract_s2_regional import fill_window, epoch_day, _write_fill_tif
+
+    window = fill_window(run_dt, farm.get("planting_date"), latest_date)
+    if not window:
+        return
+    start, stop = window
+    collection = None
+    for scale, group in ((10, ("NDVI",)), (20, ("NDMI", "NDRE"))):
+        try:
+            targets = {}
+            for name in group:
+                with rasterio.open(paths[name]) as src:
+                    transform = Transformer.from_crs(4326, src.crs, always_xy=True)
+                    polygon = project(transform.transform, farm.geometry)
+                    inside = geometry_mask([mapping(polygon)], out_shape=src.shape,
+                                           transform=src.transform, invert=True)
+                    current = src.read(1, masked=True).astype("float32").filled(np.nan)
+                    gaps = inside & ~np.isfinite(current)
+                    if gaps.any():
+                        targets[name] = (gaps, src.transform, src.crs)
+            if not targets:
+                continue
+            if collection is None:
+                collection = sentinel2_collection(geometry, start, stop)
+                if not collection.size().getInfo():
+                    return
+            names = list(targets)
+            crs = targets[names[0]][2]
+            mosaic = _dated_mosaic(collection, names).clip(geometry).unmask(RASTER_NODATA_VALUE)
+            with TemporaryDirectory() as tmp:
+                source = Path(tmp)/"dated.tif"
+                download_geotiff(mosaic, geometry, source, scale, str(crs))
+                with rasterio.open(source) as src:
+                    if src.count != 2 * len(names):
+                        raise ValueError("Unexpected band count")
+                    for i, name in enumerate(names):
+                        gaps, grid, target_crs = targets[name]
+                        if src.shape != gaps.shape or src.crs != target_crs or src.transform != grid:
+                            raise ValueError("Earlier grid differs from accepted map")
+                        values, days = src.read([2*i+1, 2*i+2])
+                        valid = gaps & (days >= epoch_day(start)) & (days < epoch_day(stop))
+                        valid &= days == np.floor(days)
+                        dest = paths[name].with_name(paths[name].stem + "_fill.tif")
+                        _write_fill_tif(dest, values, grid, target_crs.to_epsg(), valid, days)
+        except Exception as error:
+            print(f"[S2 map] {farm['farm_id']} {scale}m history unavailable: {type(error).__name__}")
+
+
 def gee_s2_fields(farm, farm_geometry, run_dt, s2_state):
     """Earth Engine Sentinel-2 part of the current record (S2_SOURCE "gee").
 
@@ -993,6 +1207,10 @@ def gee_s2_fields(farm, farm_geometry, run_dt, s2_state):
         ndvi_path, ndre_path, ndmi_path, rgb_path, crs = export_current_rasters(
             farm_id, farm.geometry, farm_geometry, composite
         )
+        _gee_earlier_maps(farm, farm_geometry, run_dt, latest_s2_date,
+                          {"NDVI": ndvi_path, "NDMI": ndmi_path, "NDRE": ndre_path})
+        _export_edge_display(farm_id, farm_geometry, farm.geometry, s2,
+                             {"NDVI": ndvi_path, "NDMI": ndmi_path, "NDRE": ndre_path}, crs)
         resolved["ndvi_raster"] = str(ndvi_path)
         resolved["ndre_raster"] = str(ndre_path)
         resolved["ndmi_raster"] = str(ndmi_path)
@@ -1023,13 +1241,16 @@ def gee_s2_fields(farm, farm_geometry, run_dt, s2_state):
         "s2_candidate_date_this_run": candidate.get("date"),
         "s2_candidate_coverage_this_run": candidate.get("coverage"),
         "s2_clear_view_regressed_this_run": bool(regressed),
+        # Audit columns: which source produced the values, and how
+        # reflectance was scaled. Earth Engine's HARMONIZED collection
+        # already removes ESA's 2022 reflectance offset.
         "s2_source": "gee:COPERNICUS/S2_SR_HARMONIZED",
         "s2_offset_rule": "harmonized_by_earth_engine",
     }
     return fields, s2_state
 
 
-def current_metrics_for_farm(farm, farm_geometry, run_dt, s2_state, s2_override=None):
+def current_metrics_for_farm(farm, farm_geometry, run_dt, s2_state, s2_override=None, regional_current=None):
     """Build one monitoring record using only this farm's boundary.
 
     ``s2_state`` is the persisted best-clear-view table (see
@@ -1042,11 +1263,14 @@ def current_metrics_for_farm(farm, farm_geometry, run_dt, s2_state, s2_override=
     """
     farm_id = str(farm["farm_id"])
     if s2_override is not None:
+        # "stac" mode: take the Sentinel-2 values extract_s2_regional.py
+        # already computed. No Earth Engine request is made for Sentinel-2.
         s2_fields = {key: s2_override.get(key) for key in S2_CURRENT_FIELDS}
     else:
+        # "gee" mode: compute Sentinel-2 on Earth Engine, as originally.
         s2_fields, s2_state = gee_s2_fields(farm, farm_geometry, run_dt, s2_state)
 
-    # Assemble farm metadata, optical metrics and empty radar placeholders into
+    # Assemble farm metadata, optical metrics and empty radar fields into
     # the single current-metrics record that downstream processing will use.
     row = {
         "farm_id": farm_id,
@@ -1093,8 +1317,15 @@ def current_metrics_for_farm(farm, farm_geometry, run_dt, s2_state, s2_override=
         sentinel1_gap_change_summary(farm_geometry, row["latest_s2_date"], run_dt)
     )
 
-    row.update(observed_rainfall_summary(farm_geometry, run_dt))
-    row.update(current_soil_moisture(farm_geometry, run_dt))
+    regional_current = regional_current or {}
+    if "rain" in regional_current:
+        row.update(regional_current["rain"])
+    else:
+        row.update(observed_rainfall_summary(farm_geometry, run_dt))
+    if "soil" in regional_current:
+        row.update(regional_current["soil"])
+    else:
+        row.update(current_soil_moisture(farm_geometry, run_dt))
     return row, s2_state
 
 
@@ -1105,10 +1336,12 @@ def current_metrics_for_farm(farm, farm_geometry, run_dt, s2_state, s2_override=
 # (radar, rainfall, soil moisture) is cached per farm and reused, and only
 # the newest windows are recomputed. Sentinel-2 comes either from
 # extract_s2_regional.py (S2_SOURCE "stac") or, in the legacy "gee" mode,
-# from Earth Engine every run.
+# from Earth Engine, with its own settled-window cache.
 # ============================================================
 def _s2_window_external(external):
     """Sentinel-2 window values from s2_timeseries.csv (S2_SOURCE "stac")."""
+    # Start from empty values. A window with no row in s2_timeseries.csv
+    # (no scenes at all) stays empty rather than being filled with zeros.
     values = {
         "ndvi": np.nan, "ndmi": np.nan, "ndre": np.nan, "evi": np.nan,
         "s2_valid_coverage": np.nan, "s2_acquisition_date": None,
@@ -1117,18 +1350,23 @@ def _s2_window_external(external):
     }
     if external is None:
         return values
+    # Copy each value that the CSV row actually has.
     for key in values:
         if key in external:
             values[key] = external[key]
+    # An empty date cell comes back from the CSV as NaN. Use None instead,
+    # which is what the Earth Engine path produces for "no acquisition".
     if values["s2_acquisition_date"] is not None and pd.isna(values["s2_acquisition_date"]):
         values["s2_acquisition_date"] = None
+    # Scene counts are read as floats from the CSV. Store a whole number.
     count = values["s2_scene_count"]
     values["s2_scene_count"] = int(count) if pd.notna(count) else 0
     return values
 
 
-def _s2_window_gee(farm_geometry, window_start, window_end):
+def _s2_window_gee(farm_geometry, window_start, window_end, farm_area=None):
     """Sentinel-2 window values from Earth Engine (legacy S2_SOURCE "gee")."""
+    # All Sentinel-2 scenes over the farm inside this window.
     s2 = sentinel2_collection(farm_geometry, window_start, window_end)
     s2_count = int(s2.size().getInfo() or 0)
     optical = {"NDVI": np.nan, "NDMI": np.nan, "NDRE": np.nan, "EVI": np.nan}
@@ -1138,16 +1376,19 @@ def _s2_window_gee(farm_geometry, window_start, window_end):
         "s2_acq_valid_coverage": np.nan, "s2_scene_count": s2_count,
     }
     if s2_count > 0:
+        # Median composite of the window, then farm means of each index.
         composite = s2.median().clip(farm_geometry)
         optical.update(
             farm_mean(composite, ["NDVI", "NDMI", "NDRE", "EVI"], farm_geometry, 20)
         )
-        values["s2_valid_coverage"] = sentinel2_valid_coverage(composite, farm_geometry)
+        values["s2_valid_coverage"] = sentinel2_valid_coverage(composite, farm_geometry, farm_area)
 
+        # Also keep the newest single scene that is clear enough on its own,
+        # so the Field Trends chart can plot real acquisition dates.
         scene_list = s2.sort("system:time_start", False).toList(s2_count)
         for scene_index in range(s2_count):
             scene = ee.Image(scene_list.get(scene_index))
-            coverage = sentinel2_valid_coverage(scene, farm_geometry)
+            coverage = sentinel2_valid_coverage(scene, farm_geometry, farm_area)
             if coverage < S2_MIN_VALID_COVERAGE:
                 continue
             scene_dt = millis_to_datetime(scene.get("system:time_start").getInfo())
@@ -1162,6 +1403,7 @@ def _s2_window_gee(farm_geometry, window_start, window_end):
                 "s2_acq_valid_coverage": coverage,
             })
             break
+    # Rename Earth Engine's upper-case band names to the CSV column names.
     values.update({
         "ndvi": optical.get("NDVI", np.nan), "ndmi": optical.get("NDMI", np.nan),
         "ndre": optical.get("NDRE", np.nan), "evi": optical.get("EVI", np.nan),
@@ -1169,54 +1411,78 @@ def _s2_window_gee(farm_geometry, window_start, window_end):
     return values
 
 
-def _context_window_gee(farm_geometry, window_start, window_end, run_dt):
+def _context_window_gee(farm_geometry, window_start, window_end, run_dt, regional=None):
     """Radar, GPM rainfall and SMAP soil moisture for one window (Earth Engine).
 
     This is the part that is cached once a window has settled.
     """
-    # Radar block: retain the newest real Sentinel-1 acquisition in the window
-    # and its orbit/pass metadata rather than mixing incompatible passes.
-    s1 = sentinel1_collection(farm_geometry, window_start, window_end)
-    s1_count = int(s1.size().getInfo() or 0)
-    vv = vh = rvi = np.nan
-    s1_acquisition_date = None
-    s1_relative_orbit = np.nan
-    s1_orbit_pass = None
-    if s1_count > 0:
-        latest_s1 = ee.Image(s1.sort("system:time_start", False).first())
-        latest_s1_dt = millis_to_datetime(latest_s1.get("system:time_start").getInfo())
-        if latest_s1_dt is not None:
-            s1_acquisition_date = latest_s1_dt.date().isoformat()
-            s1_relative_orbit = latest_s1.get("relativeOrbitNumber_start").getInfo()
-            s1_orbit_pass = latest_s1.get("orbitProperties_pass").getInfo()
-            day_start = latest_s1_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-            day_end = min(day_start + timedelta(days=1), run_dt)
-            same_day = (
-                sentinel1_collection(farm_geometry, day_start, day_end)
-                .filter(ee.Filter.eq("relativeOrbitNumber_start", s1_relative_orbit))
-                .filter(ee.Filter.eq("orbitProperties_pass", s1_orbit_pass))
-            )
-            radar = farm_mean(
-                same_day.median().clip(farm_geometry),
-                ["VV", "VH", "RVI"],
-                farm_geometry,
-                20,
-            )
-            vv, vh = radar.get("VV", np.nan), radar.get("VH", np.nan)
-            rvi = radar.get("RVI", np.nan)
+    regional = regional or {}
+    if "s1" in regional:
+        radar = regional["s1"]
+        vv = _regional_number(radar["vv_db"])
+        vh = _regional_number(radar["vh_db"])
+        rvi = _regional_number(radar["rvi"])
+        s1_acquisition_date = radar["s1_acquisition_date"]
+        s1_relative_orbit = _regional_number(radar["s1_relative_orbit"])
+        s1_orbit_pass = radar["s1_orbit_pass"]
+        s1_count = radar["s1_scene_count"]
+    else:
+        # Radar block: retain the newest real Sentinel-1 acquisition in the window
+        # and its orbit/pass metadata rather than mixing incompatible passes.
+        s1 = sentinel1_collection(farm_geometry, window_start, window_end)
+        s1_count = int(s1.size().getInfo() or 0)
+        vv = vh = rvi = np.nan
+        s1_acquisition_date = None
+        s1_relative_orbit = np.nan
+        s1_orbit_pass = None
+        if s1_count > 0:
+            # The newest radar scene in the window defines the viewing geometry.
+            latest_s1 = ee.Image(s1.sort("system:time_start", False).first())
+            stamp, orbit, track = _radar_metadata(latest_s1)
+            latest_s1_dt = millis_to_datetime(stamp)
+            if latest_s1_dt is not None:
+                s1_acquisition_date = latest_s1_dt.date().isoformat()
+                s1_relative_orbit, s1_orbit_pass = orbit, track
+                # Average only scenes from that same UTC day, orbit and pass, so
+                # backscatter from different viewing angles is never mixed.
+                day_start = latest_s1_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+                day_end = min(day_start + timedelta(days=1), run_dt)
+                same_day = (
+                    sentinel1_collection(farm_geometry, day_start, day_end)
+                    .filter(ee.Filter.eq("relativeOrbitNumber_start", s1_relative_orbit))
+                    .filter(ee.Filter.eq("orbitProperties_pass", s1_orbit_pass))
+                )
+                radar = farm_mean(
+                    same_day.median().clip(farm_geometry),
+                    ["VV", "VH", "RVI"],
+                    farm_geometry,
+                    20,
+                )
+                vv, vh = radar.get("VV", np.nan), radar.get("VH", np.nan)
+                rvi = radar.get("RVI", np.nan)
 
-    # Environmental-context block: GPM rainfall and SMAP soil moisture.
-    rain_mm, gpm_count = observed_rainfall_between(farm_geometry, window_start, window_end)
+    # Regional sharing never changes the existing centroid context geometry.
+    if "gpm" in regional:
+        rain_mm = _regional_number(regional["gpm"]["value"])
+        gpm_count = regional["gpm"]["count"]
+    else:
+        rain_mm, gpm_count = observed_rainfall_between(farm_geometry, window_start, window_end)
+    if "smap" in regional:
+        soil = _regional_number(regional["smap"]["value"])
+        smap_count = regional["smap"]["count"]
+    else:
+        # Mean SMAP surface soil moisture over a buffer around the farm, because
+        # SMAP pixels are far larger than a farm.
+        smap_context = coarse_context_geometry(farm_geometry, SMAP_CONTEXT_RADIUS_METERS)
+        smap = smap_collection(smap_context, window_start, window_end)
+        smap_count = int(smap.size().getInfo() or 0)
+        soil = np.nan
+        if smap_count > 0:
+            soil = farm_mean(
+                smap.mean(), ["soil_moisture"], smap_context, SMAP_SCALE_METERS
+            ).get("soil_moisture", np.nan)
 
-    smap_context = coarse_context_geometry(farm_geometry, SMAP_CONTEXT_RADIUS_METERS)
-    smap = smap_collection(smap_context, window_start, window_end)
-    smap_count = int(smap.size().getInfo() or 0)
-    soil = np.nan
-    if smap_count > 0:
-        soil = farm_mean(
-            smap.mean(), ["soil_moisture"], smap_context, SMAP_SCALE_METERS
-        ).get("soil_moisture", np.nan)
-
+    # These keys are exactly what the cache stores for a window.
     return {
         "vv_db": vv, "vh_db": vh, "rvi": rvi,
         "s1_acquisition_date": s1_acquisition_date,
@@ -1229,7 +1495,7 @@ def _context_window_gee(farm_geometry, window_start, window_end, run_dt):
     }
 
 
-def time_series_for_farm(farm_id, farm_geometry, run_dt, s2_windows=None, geom_key=None):
+def time_series_for_farm(farm_id, farm_geometry, run_dt, s2_windows=None, geom_key=None, regional_history=None):
     """Build 10-day windows using field-scale and coarse-context inputs.
 
     ``s2_windows`` maps window_start (ISO date) to that window's Sentinel-2
@@ -1238,25 +1504,61 @@ def time_series_for_farm(farm_id, farm_geometry, run_dt, s2_windows=None, geom_k
     ``geom_key`` identifies the farm polygon for the history cache. When it
     is None the cache is not used and every window is computed, as before.
     """
+    # History covers the past TIME_SERIES_DAYS (365) up to the run time.
     history_start = run_dt - timedelta(days=TIME_SERIES_DAYS)
+    # This farm's cached radar, rainfall and soil-moisture windows. Rows more
+    # than 30 days older than the history period are dropped on save.
     cache = (
         WindowCache("observed_context", farm_id, geom_key, history_start - timedelta(days=30))
         if geom_key is not None else None
     )
 
+    # Optical history is independent of the context cache and the STAC hand-off.
+    # Include the configured minimum clear coverage in the geometry fingerprint;
+    # bump the cache namespace if the optical science or reducer changes.
+    optical_cache = (
+        WindowCache("s2_gee_v1", farm_id,
+                    f"{geom_key}:{S2_COLLECTION}:{S2_MIN_VALID_COVERAGE!r}",
+                    history_start - timedelta(days=30))
+        if geom_key is not None and s2_windows is None else None
+    )
     rows = []
+    farm_area = None  # request the area only when an optical window needs work
+    optical_seconds = 0.0
+    context_seconds = 0.0
+    # Windows on the fixed 10-day grid shared with extract_s2_regional.py.
     for window_start, window_end in iter_windows(history_start, run_dt):
+        # Sentinel-2 part: STAC hand-off, settled GEE cache, or fresh GEE reduction.
+        optical_started = monotonic()
         if s2_windows is not None:
             optical = _s2_window_external(s2_windows.get(window_start.date().isoformat()))
         else:
-            optical = _s2_window_gee(farm_geometry, window_start, window_end)
+            optical = optical_cache.get(window_start, window_end) if optical_cache is not None else None
+            if optical is not None and all(key in optical for key in S2_WINDOW_FIELDS):
+                # Normalise the CSV date/count fields exactly like the STAC hand-off.
+                optical = _s2_window_external(optical)
+            else:
+                if farm_area is None:
+                    farm_area = farm_geometry.area(maxError=10).getInfo()
+                optical = _s2_window_gee(farm_geometry, window_start, window_end, farm_area)
+                if optical_cache is not None:
+                    optical_cache.put(window_start, window_end, optical)
+        optical_seconds += monotonic() - optical_started
+        context_started = monotonic()
 
+        # Radar, rainfall and soil moisture: reuse the cached window if it has
+        # settled, otherwise ask Earth Engine and remember the answer.
         context = cache.get(window_start, window_end) if cache is not None else None
         if context is None:
-            context = _context_window_gee(farm_geometry, window_start, window_end, run_dt)
+            context = _context_window_gee(
+                farm_geometry, window_start, window_end, run_dt,
+                (regional_history or {}).get((window_start, window_end)),
+            )
             if cache is not None:
                 cache.put(window_start, window_end, context)
+        context_seconds += monotonic() - context_started
 
+        # Same columns, in the same order, as the original timeseries.csv.
         rows.append({
             "farm_id": farm_id,
             "window_start": window_start.date().isoformat(),
@@ -1285,7 +1587,14 @@ def time_series_for_farm(farm_id, farm_geometry, run_dt, s2_windows=None, geom_k
             "smap_image_count": context["smap_image_count"],
         })
 
+    if optical_cache is not None:
+        optical_cache.save()
+        print(f"[CropIntel] {farm_id}: S2 GEE history windows reused {optical_cache.hits}, "
+              f"computed {optical_cache.misses}; optical={optical_seconds:.1f}s", flush=True)
+    print(f"[CropIntel] {farm_id}: history breakdown optical={optical_seconds:.1f}s "
+          f"context={context_seconds:.1f}s", flush=True)
     if cache is not None:
+        # Save the cache once, then log how much Earth Engine work was saved.
         cache.save()
         print(
             f"[CropIntel] {farm_id}: history windows reused {cache.hits}, "
@@ -1300,15 +1609,127 @@ def time_series_for_farm(farm_id, farm_geometry, run_dt, s2_windows=None, geom_k
 # Initialise Earth Engine, load all farms, process each farm independently,
 # then save current metrics, time series, daily rainfall and clear-view state.
 # ============================================================
+def _regional_number(value):
+    return np.nan if value is None else value
+
+
+def prefetch_regional_context(farms, geometries, run_dt):
+    """Plan requests by region and date; keep the existing cache owner unchanged."""
+    engine = RegionalGee(farms, geometries, sentinel1_collection, smap_collection, GPM_COLLECTION)
+    farm_ids = list(geometries)
+    history, daily, current = defaultdict(dict), defaultdict(dict), defaultdict(dict)
+    history_start = run_dt - timedelta(days=TIME_SERIES_DAYS)
+    history_windows = list(iter_windows(history_start, run_dt))
+    day = (run_dt - timedelta(days=RAINFALL_TREND_DAYS)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    first_day = day
+    days = []
+    while day < run_dt:
+        next_day = min(day + timedelta(days=1), run_dt)
+        days.append((day, next_day))
+        day += timedelta(days=1)
+    history_misses, daily_misses = defaultdict(list), defaultdict(list)
+    for _, farm in farms.iterrows():
+        farm_id = str(farm["farm_id"])
+        key = geometry_key(farm.geometry)
+        history_cache = WindowCache("observed_context", farm_id, key,
+                                    history_start - timedelta(days=30))
+        rain_cache = WindowCache("rain_daily", farm_id, key, first_day - timedelta(days=7))
+        for start, end in history_windows:
+            if history_cache.get(start, end) is None:
+                history_misses[start, end].append(farm_id)
+        for start, end in days:
+            if rain_cache.get(start, end, days=1) is None:
+                daily_misses[start, end].append(farm_id)
+
+    print(f"[CropIntel regional] {len(farm_ids)} farms, {len(engine.batches)} batches; "
+          f"{sum(map(len, history_misses.values()))} history and "
+          f"{sum(map(len, daily_misses.values()))} daily cache misses", flush=True)
+    for (start, end), ids in history_misses.items():
+        for kind in ("s1", "gpm", "smap"):
+            for farm_id, values in engine.get(kind, ids, start, end, run_dt).items():
+                history[farm_id].setdefault((start, end), {})[kind] = values
+    for (start, end), ids in daily_misses.items():
+        for farm_id, values in engine.get("gpm", ids, start, end).items():
+            daily[farm_id][start, end] = values
+
+    # Current SMAP: same 10-day mean and latest acquisition as the legacy path.
+    for farm_id, row in engine.get("smap", farm_ids, run_dt - timedelta(days=10), run_dt).items():
+        current[farm_id]["soil"] = {
+            "current_soil_moisture": _regional_number(row["value"]),
+            "latest_smap_date": row["latest"].date().isoformat() if row["latest"] else None,
+        }
+
+    # Current GPM: group by actual newest timestamp. Do not assign a common
+    # last-observation date unless each farm's scene set has been checked.
+    latest = engine.get("gpm", farm_ids, run_dt - timedelta(days=45), run_dt,
+                        metadata_only=True)
+    rain_groups = defaultdict(list)
+    for farm_id, row in latest.items():
+        if row["count"] == 0:
+            current[farm_id]["rain"] = {"rain_previous_7d_mm": np.nan,
+                "rain_previous_30d_mm": np.nan, "rain_latest_date": None}
+        elif row["latest"] is not None:
+            rain_groups[row["latest"]].append(farm_id)
+    for timestamp, ids in rain_groups.items():
+        end = timestamp + timedelta(minutes=31)
+        week = engine.get("gpm", ids, end - timedelta(days=7), end)
+        month = engine.get("gpm", ids, end - timedelta(days=30), end)
+        for farm_id in week.keys() & month.keys():
+            current[farm_id]["rain"] = {
+                "rain_previous_7d_mm": _regional_number(week[farm_id]["value"]),
+                "rain_previous_30d_mm": _regional_number(month[farm_id]["value"]),
+                "rain_latest_date": timestamp.date().isoformat(),
+            }
+    print(f"[CropIntel regional] {engine.requests} batched getInfo evaluations; "
+          f"{engine.shared_reductions} shared reductions; "
+          f"{engine.fallbacks} farm-dataset-window fallbacks (including singletons)", flush=True)
+    return history, daily, current
+
+
+def process_farm(job):
+    """Extract one farm with its own geometry, image state, rasters and caches."""
+    farm, run_dt, state, optical, windows, regional_history, regional_daily, regional_current = job
+    farm_id = str(farm["farm_id"])
+    started = monotonic()
+    try:
+        geom = ee_geometry_from_shapely(farm.geometry)
+        key = geometry_key(farm.geometry)
+        row, state = current_metrics_for_farm(farm, geom, run_dt, state, optical, regional_current)
+        current_end = monotonic()
+        history = time_series_for_farm(farm_id, geom, run_dt, windows, key, regional_history)
+        history_end = monotonic()
+        rain = observed_rainfall_daily_for_farm(farm_id, geom, run_dt, key, regional_daily)
+        print(f"[CropIntel] {farm_id} current={current_end-started:.1f}s "
+              f"history={history_end-current_end:.1f}s daily_rain={monotonic()-history_end:.1f}s",
+              flush=True)
+        return row, state, history, rain
+    except Exception as error:
+        raise RuntimeError(f"Observation failed for farm {farm_id}") from error
+
+
+def farm_jobs(farms, run_dt, state, optical, windows, regional_history=None, regional_daily=None, regional_current=None):
+    """Pass only one farm's rows into a worker, never the entire registry."""
+    saved = {str(key): part.copy() for key, part in state.groupby("farm_id", sort=False)}
+    for _, farm in farms.iterrows():
+        code = str(farm["farm_id"])
+        if optical is not None and code not in optical:
+            raise ValueError(f"{code} is missing from s2_current.csv. Run regional extraction first.")
+        yield (farm, run_dt, saved.get(code, state.iloc[:0].copy()),
+               optical[code] if optical is not None else None,
+               windows.get(code, {}) if windows is not None else None,
+               (regional_history or {}).get(code), (regional_daily or {}).get(code),
+               (regional_current or {}).get(code))
+
+
 def main(run_datetime: str):
     """Extract current and historical observed data for every farm polygon."""
-    # Parse the monitoring time and establish the Earth Engine session.
+    # Parse the shared reference time. Each process initialises its own EE client.
     run_dt = parse_utc_datetime(run_datetime)
     if not GEE_PROJECT_ID:
         raise RuntimeError(
             "GEE_PROJECT_ID is not set. Export your Earth Engine Google Cloud project ID before running."
         )
-    initialise_earth_engine(GEE_PROJECT_ID)
     # Discover every configured farm polygon and load the saved S2 clear-view state.
     farms = load_farms()
 
@@ -1322,6 +1743,8 @@ def main(run_datetime: str):
     s2_current_by_farm = None
     s2_windows_by_farm = None
     if S2_SOURCE == "stac":
+        # Both hand-off files must exist, or this run would silently mix
+        # sources. Stop with a clear message instead.
         s2_current_path = RAW_DIR / "s2_current.csv"
         s2_timeseries_path = RAW_DIR / "s2_timeseries.csv"
         if not s2_current_path.exists() or not s2_timeseries_path.exists():
@@ -1330,10 +1753,14 @@ def main(run_datetime: str):
                 "s2_timeseries.csv is missing. Run extract_s2_regional.py "
                 "first with the same --datetime."
             )
+        # One dictionary per farm from s2_current.csv, looked up by farm_id.
+        # farm_id is read as text so an id such as "007" keeps its zeros.
         s2_current = pd.read_csv(s2_current_path, dtype={"farm_id": str})
         s2_current_by_farm = {
             str(r["farm_id"]): r for r in s2_current.to_dict("records")
         }
+        # Window rows grouped as {farm_id: {window_start: row}}, so each farm's
+        # history loop can find its Sentinel-2 values by window start date.
         s2_timeseries = pd.read_csv(s2_timeseries_path, dtype={"farm_id": str})
         s2_windows_by_farm = {}
         for record in s2_timeseries.to_dict("records"):
@@ -1341,60 +1768,52 @@ def main(run_datetime: str):
                 str(record["window_start"])
             ] = record
 
-    # Process farms independently so every metric and raster remains tied to farm_id.
-    for _, farm in farms.iterrows():
-        farm_id = str(farm["farm_id"])
-        farm_geometry = ee_geometry_from_shapely(farm.geometry)
-        geom_key = geometry_key(farm.geometry)
-        print(
-            f"[CropIntel] {farm_id}: field data from {farm['polygon_file']}; "
-            "GPM/SMAP sampled as coarse local context"
-        )
+    ids = farms["farm_id"].astype(str)
+    if ids.empty or ids.duplicated().any() or ids.str.casefold().duplicated().any():
+        raise ValueError("Expected distinct active farm IDs before writing per-farm data.")
+    if s2_state["farm_id"].duplicated().any():
+        raise ValueError("Duplicate farm in saved optical state.")
+    workers = runtime.worker_count(len(farms))
+    print(f"[CropIntel] Active farms={len(farms)}, observed workers={workers}", flush=True)
+    regional_history, regional_daily, regional_current = {}, {}, {}
+    if regional_gee_enabled():
+        # Only the parent runs the regional prefetch. Each existing worker
+        # still authenticates independently and owns its farm cache and outputs.
+        initialise_earth_engine(GEE_PROJECT_ID)
+        geometries = {str(f["farm_id"]): ee_geometry_from_shapely(f.geometry)
+                      for _, f in farms.iterrows()}
+        regional_history, regional_daily, regional_current = prefetch_regional_context(
+            farms, geometries, run_dt)
+    jobs = farm_jobs(farms, run_dt, s2_state, s2_current_by_farm, s2_windows_by_farm,
+                     regional_history, regional_daily, regional_current)
+    results = [None] * len(farms)
+    for index, result in runtime.run_jobs(jobs, process_farm, workers, GEE_PROJECT_ID):
+        results[index] = result
 
-        s2_override = None
-        s2_windows = None
-        if s2_current_by_farm is not None:
-            s2_override = s2_current_by_farm.get(farm_id)
-            if s2_override is None:
-                raise ValueError(
-                    f"{farm_id} is missing from s2_current.csv. Re-run "
-                    "extract_s2_regional.py so every farm is included."
-                )
-            s2_windows = s2_windows_by_farm.get(farm_id, {})
-
-        row, s2_state = current_metrics_for_farm(
-            farm, farm_geometry, run_dt, s2_state, s2_override
-        )
+    # One writer commits the shared tables in registry order after all farms
+    # succeed. In STAC mode only the regional extractor owns optical state.
+    retained = [s2_state.loc[~s2_state["farm_id"].isin(ids)]]
+    for code, result in zip(ids, results, strict=True):
+        row, state, history, daily = result
+        if (row["farm_id"] != code or any(r["farm_id"] != code for r in history)
+                or any(r["farm_id"] != code for r in daily)
+                or any(v != code for v in state["farm_id"])):
+            raise ValueError("Farm identity changed during extraction.")
         if row.get("s2_clear_view_regressed_this_run"):
-            print(
-                f"[CropIntel] {farm_id}: today's search found "
-                f"{row.get('s2_candidate_date_this_run')}, older than the "
-                f"recorded {row.get('latest_s2_date')}; keeping the recorded date."
-            )
+            print(f"[CropIntel] {code} retained the previous clearer Sentinel-2 observation.")
         current_rows.append(row)
-        history_rows.extend(
-            time_series_for_farm(
-                farm_id, farm_geometry, run_dt, s2_windows, geom_key
-            )
-        )
-        rain_daily_rows.extend(
-            observed_rainfall_daily_for_farm(farm_id, farm_geometry, run_dt, geom_key)
-        )
-
-    # Write the three analysis tables and persist the updated optical state for
-    # comparison during the next scheduled run.
-    pd.DataFrame(current_rows).to_csv(
-        RAW_DIR / "current_metrics.csv", index=False
-    )
-    pd.DataFrame(history_rows).to_csv(
-        RAW_DIR / "timeseries.csv", index=False
-    )
-    pd.DataFrame(rain_daily_rows).to_csv(
-        RAW_DIR / "rain_observed_daily.csv", index=False
-    )
+        history_rows.extend(history)
+        rain_daily_rows.extend(daily)
+        if not state.empty:
+            retained.append(state)
+    tables = [
+        (RAW_DIR / "current_metrics.csv", pd.DataFrame(current_rows)),
+        (RAW_DIR / "timeseries.csv", pd.DataFrame(history_rows)),
+        (RAW_DIR / "rain_observed_daily.csv", pd.DataFrame(rain_daily_rows)),
+    ]
     if S2_SOURCE == "gee":
-        # In "stac" mode extract_s2_regional.py owns and saves this state.
-        save_s2_clear_view_state(s2_state)
+        tables.append((S2_STATE_FILE, pd.concat(retained, ignore_index=True)))
+    runtime.publish_csv(tables)
 
 
 # ============================================================

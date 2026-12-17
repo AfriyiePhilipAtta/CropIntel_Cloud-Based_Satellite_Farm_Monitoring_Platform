@@ -1,4 +1,20 @@
-"""Validate required CropIntel pipeline outputs and scientific ranges."""
+"""Check that required data reached the next processing stage.
+
+Inputs
+------
+Use the raw or processed argument to select the extraction tables or
+cropintel_monitoring.csv.
+
+Outputs
+-------
+Validation messages or exceptions identifying missing farms, columns or invalid
+values.
+
+How it works
+------------
+Check raw outputs before transformation and processed outputs before rendering. GFS
+is required by the raw check. The separate ECMWF file remains optional.
+"""
 
 from __future__ import annotations
 

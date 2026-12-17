@@ -1,4 +1,24 @@
-"""
+"""Join observations, management records and rainfall forecasts for each farm.
+
+Inputs
+------
+Raw satellite and climate tables, daily GFS and optional IFS files, management
+records and active boundaries.
+
+Outputs
+-------
+outputs/processed/cropintel_monitoring.csv, monitoring history and acquisition
+histories. forecast_daily_json stores the seven dates, amounts and model issue times
+for that row.
+
+How it works
+------------
+Use rainfall_fields to trace a forecast from input records to totals and irrigation
+screening. A missing day prevents a full-window total. Saving the daily series with
+the row preserves it after a later extraction replaces the raw files.
+
+Method notes
+------------
 Transform raw CropIntel data into crop-condition and Water & Climate indicators.
 
 This module keeps the original crop-condition early-warning status and adds a
@@ -23,6 +43,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import re
+import json
 
 import numpy as np
 import pandas as pd
@@ -335,15 +356,167 @@ def low_condition_metrics(ndvi_raster, farm_boundary):
         }
 
 
-def ecmwf_forecast_metrics(ecmwf_forecast, minimum_rain_mm=1.0):
-    """Summarize the ECMWF daily rainfall forecast, alongside GFS's own.
+def read_rainfall(raw_dir=RAW_DIR):
+    """Read each CSV once per build. Preserve IDs and group without cross-farm joins."""
+    groups = {}
+    for model, name in (("gfs", "rain_forecast_daily.csv"), ("ifs", "rain_forecast_daily_ecmwf.csv")):
+        path = raw_dir / name
+        if not path.is_file():
+            continue
+        try:
+            frame = pd.read_csv(path, dtype={"farm_id": str})
+            if not {"farm_id", "forecast_date"} <= set(frame):
+                continue
+            for fid, part in frame.groupby("farm_id", sort=False):
+                groups.setdefault(str(fid), {})[model] = part.to_dict("records")
+        except (ValueError, OSError, UnicodeError) as err:
+            print(f"Rainfall table {name} unavailable ({type(err).__name__})")
+    return groups
 
-    Kept separate from forecast_metrics() (the GFS summary) rather than
-    merged into it, since GFS's function handles 6-hour-period partial-day
-    exclusion that doesn't apply to ECMWF's already-daily series - forcing
-    them into one function risked breaking the existing GFS logic for a
-    difference that doesn't actually apply here.
+
+def _utc(value):
+    """Parse a model time in UTC, returning None for absent or invalid input."""
+    stamp = pd.to_datetime(value, utc=True, errors="coerce")
+    return None if pd.isna(stamp) else stamp
+
+
+def daily_outlook(row, source):
+    """Align the two models by calendar date and return JSON-safe daily rainfall.
+
+    The caller groups records by farm. A model must use a single issue within
+    the extractors' 48-hour search window. The report time identifies the run.
+    The first complete GFS day anchors the table when GFS is present. Retain
+    individual missing days as None so the renderer can distinguish gaps from
+    zero precipitation. The legacy IFS exception is for verified archives only.
     """
+    run = _utc(row.get("run_datetime"))
+    if run is None:
+        return None
+    expected = _utc(row.get("gfs_creation_time")) or _utc(row.get("forecast_issue_time"))
+    models = {}
+    for key, issue_key, field in (
+        ("gfs", "gfs_creation_time", "forecast_rain_mm"),
+        ("ifs", "ecmwf_creation_time", "ecmwf_forecast_rain_mm"),
+    ):
+        records = source.get(key, [])
+        if not records:
+            continue
+        cycles = {_utc(r.get(issue_key)) for r in records}
+        if len(cycles) != 1:
+            continue
+        issue = cycles.pop()
+        if issue is not None and not (run - pd.Timedelta(hours=48) <= issue <= run):
+            continue
+        if key == "gfs":
+            if issue is None or (expected is not None and issue != expected):
+                continue
+            if any("gfs_run_datetime" in r and _utc(r["gfs_run_datetime"]) != run for r in records):
+                continue
+        else:
+            if issue is None and not row.get("_verified_legacy_ifs", False):
+                continue
+            if issue is not None and any(_utc(r.get("ecmwf_run_datetime")) != run for r in records):
+                continue
+
+        values = {}
+        for record in records:
+            day = _utc(record.get("forecast_date"))
+            if day is None or day != day.normalize():
+                continue
+            val = safe_float(record.get(field))
+            if not np.isfinite(val) or val < 0:
+                val = None
+            if key == "gfs" and safe_float(record.get("contributing_6h_periods")) != 4:
+                val = None
+            # A duplicate cannot be resolved by simply adding or averaging its values.
+            values[day] = None if day in values else val
+        if not values:
+            continue
+        start = issue.ceil("D") if issue is not None else min(values)
+        if key == "ifs" and issue is not None:
+            windows = {_utc(r.get("ecmwf_window_start")) for r in records}
+            if len(windows) != 1:
+                continue
+            start = windows.pop() or start
+            if start != start.normalize() or start < issue or start > issue + pd.Timedelta(days=3):
+                continue
+        models[key] = (start, issue, values)
+    if not models:
+        return None
+    start = models.get("gfs", models.get("ifs"))[0]
+    days = [start + pd.Timedelta(days=i) for i in range(7)]
+    out = {"dates": [d.date().isoformat() for d in days]}
+    for key, (_, issue, values) in models.items():
+        out[key] = {
+            "issue": issue.strftime("%Y-%m-%d %H:%M UTC") if issue is not None else None,
+            "mm": [values.get(d) for d in days],
+        }
+    return out
+
+
+def rainfall_fields(farm, source):
+    """Build the daily snapshot and all existing summary fields from the same readings.
+
+    Three-day and seven-day totals require full coverage of their own windows.
+    A partial week can still show individual days. Recording even an empty
+    snapshot prevents future dashboard builds from substituting a later run.
+    """
+    outlook = daily_outlook(farm, source) or {}
+    dates = outlook.get("dates", [])
+    gfs = outlook.get("gfs", {})
+    ifs = outlook.get("ifs", {})
+    g = pd.DataFrame()
+    e = pd.DataFrame()
+    if gfs:
+        g = pd.DataFrame({
+            "forecast_date": dates,
+            "gfs_creation_time": source["gfs"][0]["gfs_creation_time"],
+            "forecast_source": source["gfs"][0].get("forecast_source", "NOAA GFS"),
+            "forecast_rain_mm": gfs["mm"],
+            "contributing_6h_periods": [4 if n is not None else 0 for n in gfs["mm"]],
+        })
+    if ifs:
+        e = pd.DataFrame({"forecast_date": dates, "ecmwf_forecast_rain_mm": ifs["mm"]})
+    future = forecast_metrics(g)
+    future["forecast_daily_json"] = json.dumps(outlook, separators=(",", ":"), allow_nan=False)
+    future["ecmwf_creation_time"] = ifs.get("issue")
+    return future, ecmwf_forecast_metrics(e)
+
+
+def saved_outlook(row):
+    """Decode a stored week and reject invalid dates, array lengths and amounts.
+
+    Return an empty dictionary for a damaged or unavailable snapshot. Callers
+    only use raw CSVs when the entire snapshot column predates this release.
+    """
+    try:
+        wx = json.loads(row.get("forecast_daily_json"))
+        if not isinstance(wx, dict) or not wx:
+            return {}
+        dates = wx["dates"]
+        if not isinstance(dates, list) or len(dates) != 7:
+            return {}
+        start = _utc(dates[0])
+        if start is None or dates != [(start + timedelta(days=i)).date().isoformat() for i in range(7)]:
+            return {}
+        for model in ("gfs", "ifs"):
+            if model not in wx:
+                continue
+            values = wx[model]["mm"]
+            if not isinstance(values, list) or len(values) != 7:
+                return {}
+            if any(v is not None and (type(v) not in (int, float) or not np.isfinite(v) or v < 0)
+                   for v in values):
+                return {}
+            if not isinstance(wx[model].get("issue"), str):
+                return {}
+        return wx
+    except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
+        return {}
+
+
+def ecmwf_forecast_metrics(ecmwf_forecast, minimum_rain_mm=1.0):
+    """List wet IFS days and the wettest reading, withholding incomplete weekly totals."""
     empty_result = {
         "ecmwf_forecast_rain_7d_mm": np.nan,
         "ecmwf_forecast_wettest_day": None,
@@ -378,7 +551,7 @@ def ecmwf_forecast_metrics(ecmwf_forecast, minimum_rain_mm=1.0):
         )
 
     return {
-        "ecmwf_forecast_rain_7d_mm": valid["ecmwf_forecast_rain_mm"].sum(),
+        "ecmwf_forecast_rain_7d_mm": valid["ecmwf_forecast_rain_mm"].sum(min_count=7),
         "ecmwf_forecast_wettest_day": valid.loc[wet_idx, "forecast_date"].strftime("%d %b"),
         "ecmwf_forecast_wettest_day_mm": valid.loc[wet_idx, "ecmwf_forecast_rain_mm"],
         "ecmwf_likely_rain_days": ecmwf_likely_rain_days,
@@ -456,14 +629,9 @@ def forecast_metrics(forecast, minimum_rain_mm=1.0):
                 for date in likely_days["forecast_date"]
             )
 
-        # Previously this appended " (edge days excluded; partial data)" to
-        # likely_rain_days itself, which put raw pipeline/debug language in
-        # front of the client. The same fact is already captured cleanly in
-        # forecast_partial_days_excluded (below) for any internal or future
-        # dashboard use -- the display string no longer needs to carry it.
-
-    rain_3d = df.head(3)["forecast_rain_mm"].sum(min_count=1)
-    rain_7d = df["forecast_rain_mm"].sum(min_count=1)
+        # Missing days can represent significant rainfall. Keep the sum unknown.
+    rain_3d = df.head(3)["forecast_rain_mm"].sum(min_count=3)
+    rain_7d = df["forecast_rain_mm"].sum(min_count=7)
     return {
         "forecast_source": (
             df["forecast_source"].dropna().iloc[0]
@@ -512,6 +680,160 @@ def status_for(ndvi_change, slope, low_share):
 # Crop-water functions
 # -----------------------------------------------------------------------------
 
+# Crop-water references use Table 11 (stage lengths) and Table 12 (Kc)
+# in FAO Irrigation and Drainage Paper 56, Chapter 6.
+# https://www.fao.org/4/x0490e/x0490e0b.htm
+# Defaults support screening only. A four-stage calendar is not a local
+# field observation, and winter dormancy depends on the local season.
+from config import DATA_DIR, S2_FILL_MAX_DAYS
+from functools import lru_cache
+
+
+def _annual(aliases, stages, initial, mid, end):
+    """Expand three FAO coefficient points into the four-stage interpolation format."""
+    return dict(aliases=aliases, stage_lengths_days=stages, kc=[initial, mid, mid, end],
+                interpolate_kc=True, reference=True)
+
+
+# The spring cereals use FAO's March to April temperate calendar.
+# Cotton uses the Egypt/Pakistan example, sunflower the Mediterranean example.
+# For coefficient ranges, the selected endpoints are dry grain wheat, lower
+# mid-season cotton and sunflower, and lower end-season cotton.
+# The additional vegetable calendars use continental potatoes, tropical
+# sweet potato, California desert brassicas and the June sesame example.
+_EXTRA_CROPS = {
+    "wheat": _annual(["spring wheat", "bread wheat"], [20,25,60,30], .30,1.15,.25),
+    "barley": _annual(["spring barley"], [20,25,60,30], .30,1.15,.25),
+    "oats": _annual(["oat","spring oats"], [20,25,60,30], .30,1.15,.25),
+    "sunflower": _annual(["sunflowers"], [25,35,45,25], .35,1.0,.35),
+    "cotton": _annual([], [30,50,60,55], .35,1.15,.50),
+    "sesame": _annual(["sesamum","beniseed"], [20,30,40,20], .35,1.10,.25),
+    "potato": _annual(["potatoes","irish potato"], [25,30,45,30], .50,1.15,.75),
+    "sweet potato": _annual(["sweet potatoes","sweetpotato"], [15,30,50,30], .50,1.15,.65),
+    "cabbage": _annual(["cabbages"], [40,60,50,15], .70,1.05,.95),
+    "broccoli": _annual([], [35,45,40,15], .70,1.05,.95),
+    # Winter observations require a local calendar that accounts for dormancy.
+    "winter wheat": dict(aliases=[], local_only=True),
+    # Never infer a mature canopy or ground cover from the planting date.
+    # These are FAO mid-season values for established stands only. An explicit
+    # local record identifies when that particular coefficient applies.
+    "cocoa": dict(aliases=["cacao","theobroma cacao"], perennial={"established":1.05}),
+    "coffee": dict(aliases=["arabica","robusta","coffea arabica","coffea canephora"],
+                   perennial={"bare ground":.95,"weedy ground":1.10}),
+    # FAO-56 Table 12 mid-season Kc 1.00 for "Rubber Trees". FAO-56 has no oil
+    # palm row; its "Palm Trees" row (mid-season Kc 1.00) is used.
+    "rubber": dict(aliases=["rubber tree","rubber trees","hevea","hevea brasiliensis","para rubber"],
+                   perennial={"established":1.00}),
+    "oil palm": dict(aliases=["oilpalm","oil palm tree","elaeis guineensis"],
+                     perennial={"established":1.00}),
+}
+CROP_WATER_PROFILES = {**CROP_WATER_PROFILES, **_EXTRA_CROPS}
+
+
+@lru_cache(maxsize=1)
+def _local_records():
+    """Read optional operator-approved calendars once in each transformation run.
+
+    The registry is never edited. Records match a farm ID or both region and
+    district, plus the crop. A farm-specific record takes priority. A conflict
+    or malformed local file withholds the water estimate instead of guessing.
+    """
+    path = DATA_DIR / "crop_profiles_local.json"
+    if not path.exists():
+        return []
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("Expected an array of crop profile records")
+        return rows
+    except (OSError,ValueError) as error:
+        print("Check crop_profiles_local.json:", type(error).__name__)
+        return None
+
+
+def local_profile(farm):
+    """Choose one season-specific farm or district profile without modifying global defaults."""
+    crop = crop_profile(farm.get("crop_type"))
+    if crop is None:
+        return None, ""
+    def norm(value):
+        return str(value).strip().casefold() if pd.notna(value) else ""
+    unavailable = ({"local_only": True}, "Ask your field officer to check the local crop calendar before estimating water needs.")
+    records = _local_records()
+    if records is None:
+        return unavailable
+    matches = {1:[], 2:[]}
+    for r in records:
+        if crop_profile(r.get("crop")) is not crop:
+            continue
+        if r.get("farm_id"):
+            if str(r["farm_id"]).strip() != str(farm.get("farm_id")).strip():
+                continue
+            priority = 2
+        else:
+            if not all(norm(r.get(k)) and norm(r.get(k))==norm(farm.get(k)) for k in ("region","district")):
+                continue
+            priority = 1
+        if r.get("variety") and norm(r["variety"]) != norm(farm.get("variety")):
+            continue
+        if r.get("planting_date") and str(r["planting_date"]) != str(farm.get("planting_date")):
+            continue
+        matches[priority].append(r)
+    selected = matches[2] or matches[1]
+    if not selected:
+        if crop.get("perennial"):
+            return crop, "Ask your field officer to check tree cover before estimating water needs."
+        if crop.get("local_only"):
+            return unavailable
+        return crop, ("Water needs use a typical growing season. Check how far your crop has grown." if crop.get("reference") else "")
+    if len(selected)!=1:
+        return unavailable
+    r=selected[0]
+    try:
+        if not str(r.get("source") or "").strip():
+            return unavailable
+        if crop.get("perennial"):
+            start, end = pd.Timestamp(r["valid_from"]), pd.Timestamp(r["valid_until"])
+            if pd.isna(start) or pd.isna(end) or start > end or start.tz or end.tz:
+                return unavailable
+            default = crop["perennial"][norm(r["cover"])]
+            kc = float(r.get("kc",default))
+            if not (0 < kc < 3):
+                return unavailable
+            profile=dict(crop, valid_from=start, valid_until=end, established_kc=kc)
+            return profile, "Water needs use the tree cover recorded for this growing period."
+        stages, kc = r["stage_days"], r["kc"]
+        if not isinstance(stages,list) or len(stages)!=4 or not all(type(v) is int and v>0 for v in stages):
+            return unavailable
+        if not isinstance(kc,list) or len(kc)!=3 or not all(type(v) in (float,int) and 0<v<3 for v in kc):
+            return unavailable
+        return _annual([],stages,*kc), "Water needs use a local crop calendar. Check the soil before watering."
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return unavailable
+
+
+def fill_window(run_dt, planting_date, latest_date):
+    """UTC dates from the later of planting and the age limit, up to the view.
+
+    Use a half-open interval. A same-day observation is never called older.
+    A missing or malformed season, report date or view date disables filling.
+    """
+    dates = [pd.to_datetime(x, utc=True, errors="coerce")
+             for x in (run_dt, planting_date, latest_date)]
+    if S2_FILL_MAX_DAYS <= 0 or any(pd.isna(t) for t in dates):
+        return None
+    run, planting, view = [t.normalize() for t in dates]
+    start = max(planting, run - timedelta(days=S2_FILL_MAX_DAYS))
+    if view > run or start >= view:
+        return None
+    return start.to_pydatetime(), view.to_pydatetime()
+
+
+def epoch_day(value):
+    """Use whole UTC days since 1970 so GeoTIFF float32 stores the day exactly."""
+    return int(pd.Timestamp(value).timestamp() // 86400)
+
+
 def _normalise_crop_name(value) -> str:
     """Standardize crop names so aliases can be matched consistently."""
     if value is None or pd.isna(value):
@@ -532,9 +854,16 @@ def crop_profile(crop_type):
     return None
 
 
-def crop_stage_and_kc(crop_type, planting_date, target_date):
-    """Determine simplified crop stage and stage Kc for one date."""
-    profile = crop_profile(crop_type)
+def crop_stage_and_kc(crop_type, planting_date, target_date, profile=None):
+    """Return estimated stage, Kc and elapsed planting days for one date.
+
+    Crop aliases resolve through crop_profile. Most existing profiles use one
+    constant Kc per stage. Soybean opts into a linear development transition
+    from initial to mid-season Kc and a late transition to the end-season Kc.
+    Dates outside the reference season return NaN for water-demand calculations.
+    These calendar stages do not identify soybean V/R stages in the field.
+    """
+    profile = profile if profile is not None else crop_profile(crop_type)
     if profile is None:
         return "UNKNOWN CROP", np.nan, np.nan
 
@@ -547,6 +876,13 @@ def crop_stage_and_kc(crop_type, planting_date, target_date):
     if days < 0:
         return "PRE-PLANT", np.nan, days
 
+    if profile.get("perennial"):
+        if "established_kc" in profile and profile["valid_from"] <= target <= profile["valid_until"]:
+            return "ESTABLISHED TREES", profile["established_kc"], days
+        return "TREE COVER CHECK NEEDED", np.nan, days
+    if profile.get("local_only"):
+        return "LOCAL CALENDAR NEEDED", np.nan, days
+
     stages = ["INITIAL", "DEVELOPMENT", "MID-SEASON", "LATE-SEASON"]
     cumulative = 0
     for stage, length, kc in zip(
@@ -554,6 +890,12 @@ def crop_stage_and_kc(crop_type, planting_date, target_date):
     ):
         cumulative += int(length)
         if days < cumulative:
+            if profile.get("interpolate_kc") and stage in {"DEVELOPMENT", "LATE-SEASON"}:
+                # Interpolate only for profiles that explicitly request it.
+                # Days elapsed within the current stage start at zero.
+                elapsed = days - (cumulative - int(length))
+                start_kc = profile["kc"][0] if stage == "DEVELOPMENT" else profile["kc"][2]
+                kc = start_kc + (float(kc) - start_kc) * elapsed / int(length)
             return stage, float(kc), days
 
     return "POST-SEASON", np.nan, days
@@ -575,7 +917,7 @@ def _mean_last_valid(df, column, n):
     return values.mean() if len(values) else np.nan
 
 
-def crop_water_requirement_from_windows(climate_history, crop_type, planting_date, n_windows):
+def crop_water_requirement_from_windows(climate_history, crop_type, planting_date, n_windows, profile=None):
     """
     Estimate crop water requirement by applying stage Kc to each 10-day ET0 window.
 
@@ -589,7 +931,16 @@ def crop_water_requirement_from_windows(climate_history, crop_type, planting_dat
     df["window_start"] = pd.to_datetime(df["window_start"], errors="coerce")
     df["window_end"] = pd.to_datetime(df["window_end"], errors="coerce")
     df["et0_mm"] = pd.to_numeric(df["et0_mm"], errors="coerce")
-    df = df.sort_values("window_end").dropna(subset=["et0_mm"]).tail(n_windows)
+    # Do not silently substitute an older window or a partial demand estimate
+    # for a new crop with incomplete climate or seasonal coverage.
+    strict = profile is not None and (profile.get("reference") or profile.get("perennial") or profile.get("local_only"))
+    df = df.sort_values("window_end")
+    if strict:
+        df = df.tail(n_windows)
+        if len(df) != n_windows or df[["window_start","window_end","et0_mm"]].isna().any().any():
+            return np.nan
+    else:
+        df = df.dropna(subset=["et0_mm"]).tail(n_windows)
     if df.empty:
         return np.nan
 
@@ -597,7 +948,11 @@ def crop_water_requirement_from_windows(climate_history, crop_type, planting_dat
     used = 0
     for _, row in df.iterrows():
         midpoint = row["window_start"] + (row["window_end"] - row["window_start"]) / 2
-        _, kc, _ = crop_stage_and_kc(crop_type, planting_date, midpoint)
+        _, kc, _ = crop_stage_and_kc(crop_type, planting_date, midpoint, profile)
+        if strict:
+            for check in (row["window_start"], row["window_end"] - timedelta(seconds=1)):
+                if pd.isna(crop_stage_and_kc(crop_type, planting_date, check, profile)[1]):
+                    return np.nan
         if pd.isna(kc):
             continue
         total += float(row["et0_mm"]) * float(kc)
@@ -621,7 +976,7 @@ def heat_exposure_risk(days):
 def water_stress_risk(ndmi_change, rainfall_ratio_30d, rain_forecast_7d):
     """Classify water concern with Sentinel-2 NDMI as the primary evidence.
 
-    CHIRPS rainfall, forecast rainfall and ERA5-derived ET0 are supporting
+    Observed GPM rainfall, forecast rainfall and ERA5-derived ET0 are supporting
     context. No source is interpreted as direct field soil-water measurement.
     """
     ndmi_change = safe_float(ndmi_change)
@@ -663,7 +1018,7 @@ def water_climate_metrics(
 ):
     """Combine Sentinel water evidence with rainfall and climate context.
 
-    NDMI change is the primary monitoring signal. CHIRPS, forecast rainfall and
+    NDMI change is the primary monitoring signal. Observed GPM rainfall, forecast rainfall and
     ERA5-derived temperature/ET0 provide supporting context. ERA5 soil-water
     fields are not carried into the processed monitoring table.
     """
@@ -671,9 +1026,12 @@ def water_climate_metrics(
     planting_date = farm.get("planting_date", "")
 
     current_date = climate_current.get("era5_latest_date")
+    profile, profile_note = local_profile(farm)
     stage, current_kc, days_after_planting = crop_stage_and_kc(
-        crop_type, planting_date, current_date
+        crop_type, planting_date, current_date, profile
     )
+    if stage == "TREE COVER CHECK NEEDED":
+        profile_note = "Ask your field officer to check tree cover before estimating water needs."
 
     et0_30 = safe_float(climate_current.get("climate_30d_et0_mm"))
     et0_90 = safe_float(climate_current.get("climate_90d_et0_mm"))
@@ -683,10 +1041,10 @@ def water_climate_metrics(
     )
 
     etc_30 = crop_water_requirement_from_windows(
-        climate_history, crop_type, planting_date, 3
+        climate_history, crop_type, planting_date, 3, profile
     )
     etc_90 = crop_water_requirement_from_windows(
-        climate_history, crop_type, planting_date, 9
+        climate_history, crop_type, planting_date, 9, profile
     )
 
     climate_balance_30 = (
@@ -752,6 +1110,7 @@ def water_climate_metrics(
         "field_water_primary_source": "Sentinel-2 NDMI",
         **ndmi,
         "crop_stage": stage,
+        "crop_profile_note": profile_note,
         "days_after_planting": days_after_planting,
         "crop_coefficient_kc": current_kc,
         "crop_water_requirement_30d_mm": etc_30,
@@ -923,6 +1282,27 @@ def nutrition_screening(farm, temporal, ndre, spatial, water, management):
     else:
         nitrogen_context = "No recorded nitrogen fertilizer application is available."
 
+    # Soybean obtains nitrogen through rhizobial symbiosis when nodulation is
+    # effective. Fertilizer records alone cannot measure that supply. Keep the
+    # image-based risk calculation intact and make the field guidance specific.
+    # Ghana field evidence https://pmc.ncbi.nlm.nih.gov/articles/PMC8898006/
+    soybean = crop_profile(farm.get("crop_type")) is CROP_WATER_PROFILES["soybean"]
+    nitrogen_assessment = (
+        "REVIEW N STATUS" if risk in {"HIGH", "MODERATE"} and stage in {"DEVELOPMENT", "MID-SEASON"}
+        else "NO SPECIFIC N CLAIM"
+    )
+    if soybean:
+        nitrogen_context += (
+            " Soybean nitrogen supply also depends on effective root nodulation. "
+            "Check roots, nodules and inoculation history when investigating poor growth."
+        )
+        if risk in {"HIGH", "MODERATE", "MONITOR"}:
+            recommendation = (
+                "Inspect crop colour, roots and nodules. Review inoculation and farm "
+                "records, and confirm soil or leaf conditions before changing fertilizer use."
+            )
+            nitrogen_assessment = "CHECK NODULATION"
+
     return {
         **ndre,
         "nutrient_stress_screening": risk,
@@ -930,10 +1310,7 @@ def nutrition_screening(farm, temporal, ndre, spatial, water, management):
         "nutrition_recommendation": recommendation,
         "nutrition_screening_basis": "; ".join(evidence) if evidence else "No strong crop difference detected",
         "nitrogen_context": nitrogen_context,
-        "nitrogen_assessment_status": (
-            "REVIEW N STATUS" if risk in {"HIGH", "MODERATE"} and stage in {"DEVELOPMENT", "MID-SEASON"}
-            else "NO SPECIFIC N CLAIM"
-        ),
+        "nitrogen_assessment_status": nitrogen_assessment,
         "recorded_n_applied_kg_ha": management.get("recorded_n_applied_kg_ha", np.nan),
         "recorded_p2o5_applied_kg_ha": management.get("recorded_p2o5_applied_kg_ha", np.nan),
         "recorded_k2o_applied_kg_ha": management.get("recorded_k2o_applied_kg_ha", np.nan),
@@ -954,27 +1331,24 @@ def main():
     spatial, forecast, climate and management metrics, assign screening
     statuses, and save ``cropintel_monitoring.csv``.
     """
-    # Step 1: Load outputs from the three extraction modules.
-    current = pd.read_csv(RAW_DIR / "current_metrics.csv")
-    history = pd.read_csv(RAW_DIR / "timeseries.csv")
-    forecast = pd.read_csv(RAW_DIR / "rain_forecast_daily.csv")
-    ecmwf_forecast_path = RAW_DIR / "rain_forecast_daily_ecmwf.csv"
-    ecmwf_forecast = (
-        pd.read_csv(ecmwf_forecast_path)
-        if ecmwf_forecast_path.exists()
-        else pd.DataFrame(columns=["farm_id", "forecast_date", "ecmwf_forecast_rain_mm"])
-    )
-    climate_current = pd.read_csv(RAW_DIR / "climate_current.csv")
-    climate_history = pd.read_csv(RAW_DIR / "climate_timeseries.csv")
+    # Step 1: Load observations, forecasts, climate tables and field records.
+    _local_records.cache_clear()
+    current = pd.read_csv(RAW_DIR / "current_metrics.csv", dtype={"farm_id": str})
+    history = pd.read_csv(RAW_DIR / "timeseries.csv", dtype={"farm_id": str})
+    # Group once for the whole run, keeping each model and each farm separate.
+    rain_source = read_rainfall()
+    climate_current = pd.read_csv(RAW_DIR / "climate_current.csv", dtype={"farm_id": str})
+    climate_history = pd.read_csv(RAW_DIR / "climate_timeseries.csv", dtype={"farm_id": str})
     management_records = load_management_records()
     farm_boundaries = load_farms()
 
     # Step 2: Standardize identifiers before joining farm-specific records.
-    for df in (current, history, forecast, climate_current, climate_history):
+    for df in (current, history, climate_current, climate_history):
         df["farm_id"] = df["farm_id"].astype(str)
-    if not ecmwf_forecast.empty:
-        ecmwf_forecast["farm_id"] = ecmwf_forecast["farm_id"].astype(str)
     farm_boundaries["farm_id"] = farm_boundaries["farm_id"].astype(str)
+
+    # Never transform stale rows belonging to expired or future contracts.
+    current = current[current["farm_id"].isin(set(farm_boundaries["farm_id"]))].copy()
 
     # Step 3: Calculate every indicator separately for each farm.
     results = []
@@ -1012,14 +1386,15 @@ def main():
             farm.get("ndvi_raster", ""),
             farm_boundary,
         )
-        future = forecast_metrics(forecast[forecast["farm_id"] == farm_id].copy())
-        future_ecmwf = ecmwf_forecast_metrics(
-            ecmwf_forecast[ecmwf_forecast["farm_id"] == farm_id].copy()
-            if not ecmwf_forecast.empty else ecmwf_forecast
-        )
+        future, future_ecmwf = rainfall_fields(farm, rain_source.get(farm_id, {}))
         management = summarize_management_records(management_records, farm_id)
+        # Bring the location and variety from the same registered boundary.
+        water_farm = farm.to_dict()
+        if not farm_boundary.empty:
+            for column in ("region", "district", "variety"):
+                water_farm[column] = farm_boundary.iloc[0].get(column, "")
         water = water_climate_metrics(
-            farm,
+            water_farm,
             climate_row,
             farm_climate_history,
             farm_history,
@@ -1062,9 +1437,7 @@ def main():
         results.append(combined)
 
     # Step 4: Write the single processed table consumed by all dashboards.
-    # This snapshot write is unchanged from before - it always reflects only
-    # the most recent run, and every existing consumer of this file keeps
-    # working exactly as it did.
+    # The current row and its history copy both carry the daily forecast.
     results_df = pd.DataFrame(results)
     results_df.to_csv(PROCESSED_DIR / "cropintel_monitoring.csv", index=False)
 
@@ -1236,7 +1609,7 @@ def _merge_s1_history_from_raw(history: pd.DataFrame) -> None:
 def _append_acquisition_history(path, new_row: pd.DataFrame, dedup_keys: list) -> None:
     """Shared append-and-dedup logic for the acquisition-keyed history files."""
     if path.exists():
-        existing = pd.read_csv(path)
+        existing = pd.read_csv(path, dtype={"farm_id": str})
         combined_df = pd.concat([existing, new_row], ignore_index=True)
     else:
         combined_df = new_row
@@ -1255,7 +1628,7 @@ def _append_to_history(results_df: pd.DataFrame) -> None:
     """
     history_path = PROCESSED_DIR / "cropintel_monitoring_history.csv"
     if history_path.exists():
-        existing = pd.read_csv(history_path)
+        existing = pd.read_csv(history_path, dtype={"farm_id": str})
         combined = pd.concat([existing, results_df], ignore_index=True)
     else:
         combined = results_df

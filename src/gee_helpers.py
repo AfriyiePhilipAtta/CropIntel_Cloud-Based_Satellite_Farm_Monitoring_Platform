@@ -1,4 +1,22 @@
-"""Shared Google Earth Engine and raster-download utilities for CropIntel.
+"""Share authentication, coordinate conversion and raster downloads across the extractors.
+
+Inputs
+------
+The configured project, UTC timestamps, farm geometries and image export settings.
+
+Outputs
+-------
+Earth Engine objects, local coordinate reference systems, parsed times and
+downloaded GeoTIFFs.
+
+How it works
+------------
+Use the boundary for field imagery and the surrounding context for coarse data. Keep
+the credentials outside the source directory.
+
+Method notes
+------------
+Shared Google Earth Engine and raster-download utilities for CropIntel.
 
 The functions in this module initialize Earth Engine, convert Python and
 Shapely objects to Earth Engine representations, select an appropriate UTM

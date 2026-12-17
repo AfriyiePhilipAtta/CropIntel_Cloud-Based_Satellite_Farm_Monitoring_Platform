@@ -1,4 +1,27 @@
-"""Load validated CropIntel farms from ``data/farms.csv`` and GeoJSON."""
+"""Load the registry and prepare one polygon or multipolygon per farm.
+
+Inputs
+------
+data/farms.csv and each boundary_file in the configured farms directory.
+
+Outputs
+-------
+A WGS84 GeoDataFrame with farm attributes and area in hectares.
+
+How it works
+------------
+load_farms filters by contract unless active_only is false. It combines polygon
+parts and estimates a local UTM projection for the area calculation. Keep boundary
+filenames separate from farm IDs.
+
+The optional service column says what the client bought. "monitoring" (or a
+blank, or no column at all) is the weekly crop monitoring. "eudr" is the EUDR
+deforestation check only. "both" is crop monitoring with the EUDR check. eudr
+and both are for cocoa, coffee, rubber and oil palm plots only. By default
+load_farms returns the farms that get monitoring (monitoring and both), so every
+monitoring step skips EUDR-only plots. service="eudr" returns the plots the EUDR
+step checks (eudr and both), service="eudr_only" the plots with no monitoring.
+"""
 
 from __future__ import annotations
 
@@ -9,8 +32,17 @@ import geopandas as gpd
 import pandas as pd
 from shapely.geometry import MultiPolygon, Polygon
 
+from contracts import is_active, contract_dates
 from config import DATE_DAY_FIRST, FARM_REGISTRY_FILE, POLYGON_DIR
 
+
+SERVICES = ("monitoring", "eudr", "both")
+# Which registry service values each load_farms(service=...) choice returns.
+SELECT = {"monitoring": {"monitoring", "both"}, "eudr": {"eudr", "both"},
+          "eudr_only": {"eudr"}, "all": set(SERVICES)}
+# Tree crops covered by Regulation (EU) 2023/1115 and by Whisp's perennial
+# crop decision tree (risk_pcrop).
+EUDR_CROPS = ("cocoa", "coffee", "rubber", "oil palm")
 
 REQUIRED_COLUMNS = [
     "farm_id", "farm_name", "region", "district", "crop", "variety",
@@ -110,6 +142,15 @@ def load_farm_registry(path: Path = FARM_REGISTRY_FILE) -> pd.DataFrame:
     registry["production_system"] = registry["production_system"].str.lower()
     if not registry["production_system"].isin({"rainfed", "irrigated"}).all():
         raise ValueError("production_system must be rainfed or irrigated")
+    service = registry["service"] if "service" in registry.columns else pd.Series("", index=registry.index)
+    registry["service"] = service.astype(str).str.strip().str.lower().replace("", "monitoring")
+    bad = registry.index[~registry["service"].isin(SERVICES)].tolist()
+    if bad:
+        raise ValueError(f"farms.csv column 'service' must be monitoring, eudr or both on rows {[row + 2 for row in bad]}")
+    crop = registry["crop"].str.strip().str.lower()
+    bad = registry.index[registry["service"].isin({"eudr", "both"}) & ~crop.isin(EUDR_CROPS)].tolist()
+    if bad:
+        raise ValueError(f"The EUDR check is for cocoa, coffee, rubber or oil palm. Check rows {[row + 2 for row in bad]}")
     return registry
 
 
@@ -134,15 +175,47 @@ def _read_boundary(path: Path) -> tuple[object, str]:
     return _repair_polygon(geometry, path), source_crs
 
 
+def _run_selection():
+    """Farm IDs of this monitoring run, or None outside a DAG run."""
+    import json
+    import os
+    path = os.getenv("CROPINTEL_RUN_FARMS", "").strip()
+    if not path:
+        return None
+    return set(json.loads(Path(path).read_text())["farms"])
+
+
 def load_farms(
     polygon_dir: Path = POLYGON_DIR,
     registry_path: Path = FARM_REGISTRY_FILE,
+    active_only: bool = True,
+    service: str = "monitoring",
+    due_only: bool = True,
 ) -> gpd.GeoDataFrame:
-    """Return one validated WGS84 farm row for each registry entry."""
+    """Return one validated WGS84 farm row for each registry entry.
+
+    service is "monitoring" (default, monitoring and both), "eudr" (eudr and
+    both), "eudr_only" or "all".
+
+    In a monitoring DAG run, CROPINTEL_RUN_FARMS names the JSON file of the
+    farms whose 14-day turn is today (contracts.py --select-monitoring). With
+    service="monitoring" and due_only, only those farms are returned, so every
+    step of that run works on the same farms.
+    """
+    selected = _run_selection() if service == "monitoring" and due_only else None
+    if service not in SELECT:
+        raise ValueError("service must be monitoring, eudr, eudr_only or all")
     polygon_dir = Path(polygon_dir).expanduser().resolve()
     registry = load_farm_registry(registry_path)
     rows = []
     for _, record in registry.iterrows():
+        contract_dates(record.to_dict())
+        if active_only and not is_active(record.to_dict()):
+            continue
+        if record["service"] not in SELECT[service]:
+            continue
+        if selected is not None and record["farm_id"] not in selected:
+            continue
         boundary_name = Path(record["boundary_file"])
         if boundary_name.name != record["boundary_file"]:
             raise ValueError(
@@ -175,7 +248,10 @@ def load_farms(
                 "polygon_path": str(boundary_path),
                 "source_crs": source_crs,
                 "total_area_ha": total_area_ha,
+                "service": record["service"],
                 "geometry": geometry,
             }
         )
+    if not rows:
+        return gpd.GeoDataFrame(columns=["farm_id", "geometry"], geometry="geometry", crs="EPSG:4326")
     return gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:4326")
